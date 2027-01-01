@@ -4,12 +4,14 @@
 //	mcp-gate test  -config gate.yaml [-cases policies/tests.yaml]
 //	mcp-gate check -config gate.yaml
 //	mcp-gate hash-token <token>
+//	mcp-gate deferred [-policies policies] [-report deferred.json]
 package main
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,6 +29,7 @@ import (
 	"github.com/builtbyshailendra/mcp-gate/internal/audit"
 	"github.com/builtbyshailendra/mcp-gate/internal/authz"
 	"github.com/builtbyshailendra/mcp-gate/internal/config"
+	"github.com/builtbyshailendra/mcp-gate/internal/deferred"
 	"github.com/builtbyshailendra/mcp-gate/internal/gate"
 	"github.com/builtbyshailendra/mcp-gate/internal/policytest"
 )
@@ -43,6 +46,8 @@ func main() {
 		err = test(os.Args[2:])
 	case "check":
 		err = check(os.Args[2:])
+	case "deferred":
+		err = runDeferred(os.Args[2:])
 	case "hash-token":
 		if len(os.Args) != 3 {
 			usage()
@@ -63,7 +68,8 @@ func usage() {
   mcp-gate serve -config gate.yaml          run the gate
   mcp-gate test  -config gate.yaml          run the policy test cases
   mcp-gate check -config gate.yaml          load the policies and show who sees which tools
-  mcp-gate hash-token <token>               print the sha256 to put in the config`)
+  mcp-gate hash-token <token>               print the sha256 to put in the config
+  mcp-gate deferred [-report deferred.json] queued calls whose access changed before they ran`)
 	os.Exit(2)
 }
 
@@ -220,4 +226,59 @@ func check(args []string) error {
 		fmt.Fprintln(tw)
 	}
 	return tw.Flush()
+}
+
+// runDeferred plays each queued-call scenario against the queue that checks
+// again at run time and against one that trusts the approval, and fails if the
+// checking queue gets any of them wrong.
+func runDeferred(args []string) error {
+	fs := flag.NewFlagSet("deferred", flag.ExitOnError)
+	dir := fs.String("policies", "policies", "policy directory (schema.cedarschema and *.cedar)")
+	out := fs.String("report", "", "write the full report as JSON here")
+	js := fs.String("demo-data", "", "write the report as a script for docs/deferred.html here")
+	_ = fs.Parse(args)
+	schema, files, err := deferred.ReadDir(*dir)
+	if err != nil {
+		return err
+	}
+	rep, err := deferred.Run(schema, files, "k8s")
+	if err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "scenario\tchecked again at run\ttrusting the approval\tok")
+	for _, r := range rep.Rows {
+		mark := "yes"
+		if !r.Expected {
+			mark = "NO"
+		}
+		fmt.Fprintf(tw, "%s\t%s, %d write(s)\t%s, %d write(s)\t%s\n", r.Name, r.Gate.Final, r.Gate.Writes, r.Baseline.Final, r.Baseline.Writes, mark)
+	}
+	_ = tw.Flush()
+	for _, t := range []struct {
+		name string
+		t    deferred.Totals
+	}{{"checked again", rep.Gate}, {"trusting the approval", rep.Baseline}} {
+		fmt.Printf("\n%s: %d unauthorized write(s), %d false denial(s), %d of %d controls ran, %d of %d runs decided at run time, %d of %d decisions name a policy version (%d say there was no policy state)",
+			t.name, t.t.UnauthorizedWrites, t.t.FalseDenials, t.t.ControlsSucceeded, t.t.Controls, t.t.RunsDecidedFresh, t.t.Runs, t.t.DecisionsVersioned, t.t.Decisions, t.t.NoStateDecisions)
+	}
+	fmt.Println()
+	body, err := json.MarshalIndent(rep, "", " ")
+	if err != nil {
+		return err
+	}
+	if *out != "" {
+		if err := os.WriteFile(*out, append(body, '\n'), 0o644); err != nil {
+			return err
+		}
+	}
+	if *js != "" {
+		if err := os.WriteFile(*js, []byte("// Written by: mcp-gate deferred -demo-data docs/deferred-data.js\nwindow.DEFERRED = "+string(body)+";\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	if f := rep.Failures(); len(f) > 0 {
+		return fmt.Errorf("%d scenario(s) ended wrong: %s", len(f), strings.Join(f, "; "))
+	}
+	return nil
 }

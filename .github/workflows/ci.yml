@@ -23,6 +23,8 @@ jobs:
         run: go test -race -count=1 ./...
       - name: policy test cases
         run: go run ./cmd/mcp-gate test -config gate.yaml
+      - name: queued calls are checked again when they run
+        run: go run ./cmd/mcp-gate deferred -report deferred.json
       - name: fuzz, 30 s per target
         run: |
           go test -run '^$' -fuzz '^FuzzParseAgreesWithLenientParser$' -fuzztime 30s ./internal/gate
