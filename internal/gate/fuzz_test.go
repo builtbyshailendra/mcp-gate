@@ -34,6 +34,14 @@ func FuzzParseAgreesWithLenientParser(f *testing.F) {
 		if rf != nil {
 			return
 		}
+		// The gate decides on a tools/call only after parseCallParams, so a
+		// call it refuses there was never accepted.
+		var call *callParams
+		if msg.Method == "tools/call" {
+			if call, rf = parseCallParams(msg); rf != nil {
+				return
+			}
+		}
 		var lenient struct {
 			Method string `json:"method"`
 			Params struct {
@@ -52,11 +60,7 @@ func FuzzParseAgreesWithLenientParser(f *testing.F) {
 		if lenient.Method != msg.Method {
 			t.Fatalf("gate read method %q, lenient parser %q", msg.Method, lenient.Method)
 		}
-		if msg.Method != "tools/call" {
-			return
-		}
-		call, rf := parseCallParams(msg)
-		if rf != nil {
+		if call == nil {
 			return
 		}
 		if lenient.Params.Name != call.Name {

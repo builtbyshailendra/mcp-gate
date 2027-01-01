@@ -4,3 +4,4 @@
 *.out
 audit*.jsonl
 /testdata/fuzz/*/cache
+gate.log
