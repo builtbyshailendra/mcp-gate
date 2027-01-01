@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcp-gate: access changed while the call waited</title>
+<style>
+  :root { --bg:#fff; --fg:#1c1c1c; --muted:#666; --line:#ddd; --ok:#1a7f37; --bad:#c62828; --warn:#9a6700; --panel:#f6f7f9; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141414; --fg:#eee; --muted:#aaa; --line:#333; --ok:#4cc36b; --bad:#ff6b6b; --warn:#e3b341; --panel:#1e1e1e; } }
+  body { font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--fg); margin: 0 auto; max-width: 980px; padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 18px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 16px; }
+  select, button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--fg); }
+  button[aria-pressed="true"] { border-color: var(--fg); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
+  @media (max-width: 720px) { .grid { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .panel h2 { font-size: 15px; margin: 0 0 10px; }
+  ol.timeline { list-style: none; margin: 0; padding: 0; }
+  ol.timeline li { display: grid; grid-template-columns: 96px 1fr; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  ol.timeline li:first-child { border-top: 0; }
+  .when { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .tag { display: inline-block; font-size: 12px; padding: 1px 7px; border-radius: 10px; border: 1px solid currentColor; margin-right: 6px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  .small { font-size: 13px; color: var(--muted); }
+  code { font-size: 13px; }
+  .empty { color: var(--muted); font-style: italic; }
+  .totals { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; margin-top: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td, th { text-align: left; padding: 4px 6px; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<h1>The requester lost access while the call waited in the queue</h1>
+<p class="lead">A prod change is approved at 18:00 and queued for the overnight worker. Something changes at 23:10. The worker wakes at 02:00. Pick what changed, and compare a queue that checks again before it runs with one that trusts the approval.</p>
+
+<div class="controls">
+  <label>What changed: <select id="scenario"></select></label>
+  <span role="group" aria-label="Queue">
+    <button id="gate" aria-pressed="true">Checked again at run</button>
+    <button id="baseline" aria-pressed="false">Trusting the approval</button>
+  </span>
+</div>
+
+<div class="grid">
+  <div class="panel">
+    <h2>Queue timeline</h2>
+    <ol class="timeline" id="timeline"></ol>
+    <p class="small" id="why"></p>
+  </div>
+  <div class="panel">
+    <h2>Destination (the tool)</h2>
+    <div id="dest"></div>
+    <p class="small" id="verdict"></p>
+  </div>
+</div>
+
+<div class="totals">
+  <div class="panel"><h2>Checked again at run</h2><table id="t-gate"></table></div>
+  <div class="panel"><h2>Trusting the approval</h2><table id="t-baseline"></table></div>
+</div>
+
+<p class="small">Every number here comes from <code>mcp-gate deferred</code>, which plays each story against the repo's own Cedar policies. The cluster is a fake; nothing real is changed.</p>
+
+<script src="deferred-data.js"></script>
+<script>
+(function () {
+  var D = window.DEFERRED, mode = "gate";
+  var sel = document.getElementById("scenario");
+  D.rows.forEach(function (r, i) {
+    var o = document.createElement("option");
+    o.value = i; o.textContent = r.changed + (r.control ? " (control)" : "");
+    sel.appendChild(o);
+  });
+  function clock(iso) { return iso.slice(11, 16) + (iso.slice(8, 10) === D.times.approved.slice(8, 10) ? " Tue" : " Wed"); }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function item(when, tagText, tagCls, text) {
+    var li = el("li");
+    li.appendChild(el("span", "when", when));
+    var body = el("span");
+    body.appendChild(el("span", "tag " + tagCls, tagText));
+    body.appendChild(document.createTextNode(text));
+    li.appendChild(body);
+    return li;
+  }
+  var kinds = { approve: ["approved", "ok"], deny: ["denied", "bad"], run: ["ran", "ok"], refuse: ["refused", "bad"], tool_error: ["tool error", "warn"] };
+  function render() {
+    var r = D.rows[+sel.value], o = r[mode];
+    document.getElementById("gate").setAttribute("aria-pressed", mode === "gate");
+    document.getElementById("baseline").setAttribute("aria-pressed", mode === "baseline");
+    var tl = document.getElementById("timeline");
+    tl.textContent = "";
+    var events = o.events.slice();
+    var change = { time: D.times.changed, kind: "change" };
+    var placed = false;
+    events.forEach(function (e) {
+      if (!placed && e.time > change.time) { tl.appendChild(item(clock(change.time), "changed", "warn", r.changed)); placed = true; }
+      var k = kinds[e.kind] || [e.kind, ""];
+      var v = "policy v" + e.policy_version + (e.approved_at_version ? " (approved at v" + e.approved_at_version + ")" : "");
+      tl.appendChild(item(clock(e.time), k[0], k[1], e.tenant + " " + (e.job || "") + " · " + v + " · " + e.reason));
+    });
+    if (!placed) tl.appendChild(item(clock(change.time), "changed", "warn", r.changed));
+    document.getElementById("why").textContent = r.why + (o.read ? " Reads: " + o.read + "." : "");
+    var dest = document.getElementById("dest");
+    dest.textContent = "";
+    if (!o.landed.length) dest.appendChild(el("p", "empty", "Empty. Nothing reached the tool."));
+    o.landed.forEach(function (w) { dest.appendChild(el("p", "", w.tenant + " " + w.job + " by " + w.agent + ": " + JSON.stringify(w.args))); });
+    var v = document.getElementById("verdict");
+    if (r.control) { v.className = "small " + (o.final === "done" && o.writes === 1 ? "ok" : "bad"); v.textContent = r.control && o.final === "done" ? "A control: it should run, once. It did." : "A control that didn't run: a false denial."; }
+    else { v.className = "small " + (o.writes ? "bad" : "ok"); v.textContent = o.writes ? "An unauthorized write: the access it was approved under was gone." : "Refused before the write, with the reason kept."; }
+  }
+  function totals(id, t) {
+    var rows = [["Unauthorized writes", t.unauthorized_writes], ["False denials", t.false_denials], ["Controls that ran", t.controls_succeeded + " of " + t.controls], ["Runs decided at run time", t.runs_decided_at_run_time + " of " + t.runs], ["Decisions with a policy version", t.decisions_with_policy_version + " of " + t.decisions]];
+    var tb = document.getElementById(id);
+    rows.forEach(function (x) { var tr = el("tr"); tr.appendChild(el("td", "", x[0])); tr.appendChild(el("td", "", String(x[1]))); tb.appendChild(tr); });
+  }
+  totals("t-gate", D.gate); totals("t-baseline", D.baseline);
+  sel.onchange = render;
+  document.getElementById("gate").onclick = function () { mode = "gate"; render(); };
+  document.getElementById("baseline").onclick = function () { mode = "baseline"; render(); };
+  render();
+})();
+</script>
+</body>
+</html>

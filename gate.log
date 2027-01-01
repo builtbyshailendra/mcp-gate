@@ -1,0 +1,1 @@
+{"time":"2027-01-01T07:54:11.478799928Z","level":"INFO","msg":"mcp-gate listening","agents":"http://127.0.0.1:8081/mcp","upstream":"http://127.0.0.1:8090/mcp","admin":"http://127.0.0.1:9091","policies":7,"tools":"delete_namespace,get_logs,list_pods,restart_deployment,scale_deployment"}

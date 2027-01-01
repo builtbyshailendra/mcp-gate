@@ -61,6 +61,44 @@ go test ./...
 | `weekend-prod-freeze` | forbid prod writes on Saturday and Sunday (gate's time zone) |
 | `no-destructive-tools` | forbid the `destructive` group (`delete_namespace`) |
 
+<!-- deferred -->
+## When access changes while a call waits in a queue
+
+The gate decides a call when it arrives. Some calls don't run when they arrive: an agent's prod change is approved at 18:00 and queued for a worker that wakes at 02:00. If the agent goes off call at 23:10, the approval is stale by the time it runs.
+
+`internal/deferred` is a small queue that keeps two things apart:
+
+- **What the approval fixes:** the exact arguments. The job stores them with a SHA-256 digest, and a job whose arguments changed is refused.
+- **What it doesn't:** permission. Every run, and every retry, asks the tenant's current Cedar policies again, through the same engine the gate uses. Each decision records the tenant and the policy version it was made at.
+
+Two tenants share agent names and job numbers on purpose. Missing or broken policy state is a deny. `mcp-gate deferred` plays twelve stories against this queue and against a control that trusts the approval, using the repo's own policies:
+
+| What changed between approval and run | Checked again at run | Trusting the approval |
+|---|---|---|
+| The requester went off call | refused, nothing written | written |
+| The requester moved from SRE to support | refused | written |
+| The requester's access was removed | refused | written |
+| A change freeze was added to the tenant's policies | refused | written |
+| The tenant's policy state is missing | refused | written |
+| A broken policy file was saved | refused | written |
+| First try timed out, then the requester went off call | timed out, then refused | timed out, then written |
+| The queued arguments were changed to 0 replicas | refused | 0 replicas written |
+| *Control:* the same agent name in the other tenant | ran once | ran once |
+| *Control:* another agent's role changed | ran once, at the new version | ran once |
+| *Control:* first try timed out, nothing else changed | ran once | ran once |
+| *Control:* both tenants have a `job-1` | each reads only its own | each reads only its own |
+
+Checked again at run: 0 unauthorized writes, 0 false denials, 4 of 4 controls ran, 14 of 14 runs decided at run time. Every decision names its policy version, except the one made with no policy state, which says so. Trusting the approval: 8 unauthorized writes.
+
+```bash
+go run ./cmd/mcp-gate deferred -report results/deferred.json
+```
+
+Refusals keep the reason, for example `approved at policy version 1, refused at version 2: no policy permits agent "oncall-bot" to call scale_deployment with these arguments (default deny)`. [docs/deferred.html](docs/deferred.html) shows the queue timeline for each story, with the destination that stays empty.
+
+What it doesn't do: it's an in-memory queue and a fake destination, not a job system. A run that passes the check can still race with a revocation that lands in the milliseconds before the tool is called. Any policy change, related or not, makes the next run decide again; it doesn't ask a person to approve again.
+<!-- /deferred -->
+
 ## What it doesn't protect against
 
 - **A reachable tool server.** If agents can reach the MCP server directly, nothing here applies. The server must only be reachable from the gate.
@@ -78,6 +116,7 @@ go test ./...
 | `cmd/agent` | a small MCP client that plays the agent |
 | `internal/gate` | HTTP handling, strict parsing, SSE filter, metrics |
 | `internal/authz` | Cedar engine, schema checks, hot-reload store |
+| `internal/deferred` | a queue that checks permission again when an approved call finally runs |
 | `internal/policytest` | policy test runner |
 | `internal/config`, `internal/audit`, `internal/demo` | config, audit log, fake cluster |
 | `policies/` | `schema.cedarschema`, the `.cedar` policies, `tests.yaml` |
